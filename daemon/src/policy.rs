@@ -1,5 +1,5 @@
 use crate::json::JsonValue;
-use crate::util::now_iso8601;
+use crate::util::{hex_encode, now_iso8601, random_bytes};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RiskLevel {
@@ -94,7 +94,6 @@ impl ApprovalRequest {
 pub struct PolicyFirewall {
     rules: Vec<PolicyRule>,
     approvals: Vec<ApprovalRequest>,
-    next_approval_seq: usize,
 }
 
 impl PolicyFirewall {
@@ -161,7 +160,6 @@ impl PolicyFirewall {
         Self {
             rules,
             approvals: Vec::new(),
-            next_approval_seq: 1,
         }
     }
 
@@ -199,9 +197,8 @@ impl PolicyFirewall {
         risk: RiskLevel,
         prompt: &str,
         target: &str,
-    ) -> ApprovalRequest {
-        let id = format!("appr-{:04}", self.next_approval_seq);
-        self.next_approval_seq += 1;
+    ) -> Result<ApprovalRequest, String> {
+        let id = hex_encode(&random_bytes::<16>()?);
         let req = ApprovalRequest {
             id,
             created_at: now_iso8601(),
@@ -214,7 +211,7 @@ impl PolicyFirewall {
             target: target.to_string(),
         };
         self.approvals.push(req.clone());
-        req
+        Ok(req)
     }
 
     pub fn decide(&mut self, id: &str, approved: bool) -> Result<ApprovalRequest, String> {
@@ -273,11 +270,21 @@ mod tests {
         assert_eq!(risk, RiskLevel::High);
         assert_eq!(dec, PolicyDecision::Ask);
 
-        let req = fw.enqueue_approval("system.shell", "Run shell check", risk, "run shell check", "uname -a");
+        let req = fw.enqueue_approval("system.shell", "Run shell check", risk, "run shell check", "uname -a").unwrap();
         assert_eq!(fw.pending_count(), 1);
 
         let decided = fw.decide(&req.id, true).unwrap();
         assert_eq!(decided.status, "approved");
         assert_eq!(fw.pending_count(), 0);
+    }
+
+    #[test]
+    fn test_approval_ids_are_random_hex() {
+        let mut fw = PolicyFirewall::new();
+        let first = fw.enqueue_approval("system.shell", "one", RiskLevel::High, "one", "one").unwrap();
+        let second = fw.enqueue_approval("system.shell", "two", RiskLevel::High, "two", "two").unwrap();
+        assert_eq!(first.id.len(), 32);
+        assert!(first.id.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(first.id, second.id);
     }
 }

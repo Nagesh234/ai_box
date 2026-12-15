@@ -7,13 +7,15 @@ mod router;
 mod snapshot;
 mod util;
 
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use agent::{execute_approved, run_prompt, AgentContext};
 use audit::AuditLog;
@@ -22,11 +24,12 @@ use memory::MemoryStore;
 use policy::PolicyFirewall;
 use router::ModelRouter;
 use snapshot::SnapshotManager;
-use util::url_decode;
+use util::{hex_encode, random_bytes, url_decode};
 
 pub struct AppState {
     pub started_at: Instant,
     pub webui_dir: PathBuf,
+    api_token: String,
     pub policy: PolicyFirewall,
     pub audit: AuditLog,
     pub snapshots: SnapshotManager,
@@ -39,6 +42,7 @@ impl AppState {
         Ok(Self {
             started_at: Instant::now(),
             webui_dir: webui_dir.to_path_buf(),
+            api_token: load_or_create_api_token(data_dir)?,
             policy: PolicyFirewall::new(),
             audit: AuditLog::new(data_dir)?,
             snapshots: SnapshotManager::new(data_dir)?,
@@ -122,12 +126,25 @@ fn main() {
         webui_dir.display()
     );
 
+    let active_connections = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
+                if active_connections
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                        (current < 32).then_some(current + 1)
+                    })
+                    .is_err()
+                {
+                    drop(stream);
+                    continue;
+                }
                 let state = Arc::clone(&state);
+                let port = addr.rsplit_once(':').and_then(|(_, p)| p.parse().ok()).unwrap_or(8080);
+                let active_connections = Arc::clone(&active_connections);
                 thread::spawn(move || {
-                    handle_connection(stream, state);
+                    handle_connection(stream, state, port);
+                    active_connections.fetch_sub(1, Ordering::AcqRel);
                 });
             }
             Err(e) => eprintln!("Connection accept error: {}", e),
@@ -135,12 +152,28 @@ fn main() {
     }
 }
 
-fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<AppState>>) {
+fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<AppState>>, port: u16) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let req = match read_http_request(&mut stream) {
         Ok(r) => r,
-        Err(_) => return,
+        Err(resp) => {
+            write_http_response(&mut stream, &resp);
+            return;
+        }
     };
 
+    let token = match state.lock() {
+        Ok(s) => s.api_token.clone(),
+        Err(_) => {
+            write_http_response(&mut stream, &HttpResponse::err_json(500, "Internal Server Error", "state lock poisoned"));
+            return;
+        }
+    };
+    if let Some(resp) = validate_request(&req, &token, port) {
+        write_http_response(&mut stream, &resp);
+        return;
+    }
     let resp = dispatch_request(&req.method, &req.target, &req.body, &state);
     write_http_response(&mut stream, &resp);
 }
@@ -149,9 +182,10 @@ struct ParsedRequest {
     method: String,
     target: String,
     body: String,
+    headers: std::collections::HashMap<String, String>,
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, String> {
+fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, HttpResponse> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 2048];
     let header_end;
@@ -159,47 +193,56 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, String> {
     loop {
         let n = stream
             .read(&mut chunk)
-            .map_err(|e| format!("read error: {}", e))?;
+            .map_err(|e| HttpResponse::err_json(400, "Bad Request", &format!("read error: {}", e)))?;
         if n == 0 {
-            return Err("eof before headers".to_string());
+            return Err(HttpResponse::err_json(400, "Bad Request", "eof before headers"));
         }
         buf.extend_from_slice(&chunk[..n]);
         if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+            if pos + 4 > 64 * 1024 {
+                return Err(HttpResponse::err_json(431, "Request Header Fields Too Large", "headers exceed 64 KiB"));
+            }
             header_end = pos + 4;
             break;
         }
         if buf.len() > 64 * 1024 {
-            return Err("headers too large".to_string());
+            return Err(HttpResponse::err_json(431, "Request Header Fields Too Large", "headers exceed 64 KiB"));
         }
     }
 
     let header_str = String::from_utf8_lossy(&buf[..header_end]);
     let mut lines = header_str.split("\r\n");
-    let request_line = lines.next().ok_or_else(|| "missing request line".to_string())?;
+    let request_line = lines.next().ok_or_else(|| HttpResponse::err_json(400, "Bad Request", "missing request line"))?;
     let mut parts = request_line.split_whitespace();
     let method = parts
         .next()
-        .ok_or_else(|| "missing method".to_string())?
+        .ok_or_else(|| HttpResponse::err_json(400, "Bad Request", "missing method"))?
         .to_string();
     let target = parts
         .next()
-        .ok_or_else(|| "missing target".to_string())?
+        .ok_or_else(|| HttpResponse::err_json(400, "Bad Request", "missing target"))?
         .to_string();
 
     let mut content_length: usize = 0;
+    let mut headers = std::collections::HashMap::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
             if k.trim().eq_ignore_ascii_case("content-length") {
                 content_length = v.trim().parse().unwrap_or(0);
             }
         }
     }
 
+    if content_length > 1024 * 1024 {
+        return Err(HttpResponse::err_json(413, "Payload Too Large", "request body exceeds 1 MiB"));
+    }
+
     let mut body_bytes = buf[header_end..].to_vec();
     while body_bytes.len() < content_length {
         let n = stream
             .read(&mut chunk)
-            .map_err(|e| format!("body read error: {}", e))?;
+            .map_err(|e| HttpResponse::err_json(400, "Bad Request", &format!("body read error: {}", e)))?;
         if n == 0 {
             break;
         }
@@ -212,6 +255,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, String> {
         method,
         target,
         body,
+        headers,
     })
 }
 
@@ -221,7 +265,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) {
     let header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         resp.status,
         resp.reason,
         resp.content_type,
@@ -238,10 +282,6 @@ fn dispatch_request(
     body: &str,
     state: &Arc<Mutex<AppState>>,
 ) -> HttpResponse {
-    if method == "OPTIONS" {
-        return HttpResponse::bytes(204, "No Content", "text/plain", Vec::new());
-    }
-
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p, Some(q)),
         None => (target, None),
@@ -291,15 +331,27 @@ fn dispatch_request(
                 None => return HttpResponse::err_json(400, "Bad Request", "missing 'prompt' string"),
             };
 
-            let s = &mut *st;
-            let mut ctx = AgentContext {
-                policy: &mut s.policy,
-                audit: &mut s.audit,
-                snapshots: &mut s.snapshots,
-                memory: &mut s.memory,
-                router: &s.router,
+            let router = st.router.clone();
+            let (mut res, pending_call) = {
+                let s = &mut *st;
+                let mut ctx = AgentContext {
+                    policy: &mut s.policy,
+                    audit: &mut s.audit,
+                    snapshots: &mut s.snapshots,
+                    memory: &mut s.memory,
+                    router: &router,
+                    defer_router: true,
+                    pending_router_call: None,
+                };
+                let result = run_prompt(&prompt, &mut ctx);
+                (result, ctx.pending_router_call.take())
             };
-            let res = run_prompt(&prompt, &mut ctx);
+            drop(st);
+            if let Some((prompt, context)) = pending_call {
+                let routed = router.generate(&prompt, &context);
+                res.reply = routed.reply;
+                res.model_mode = routed.mode;
+            }
             HttpResponse::ok_json(res.to_json())
         }
 
@@ -351,6 +403,8 @@ fn dispatch_request(
                 snapshots: &mut s.snapshots,
                 memory: &mut s.memory,
                 router: &s.router,
+                defer_router: false,
+                pending_router_call: None,
             };
             let (snap_id, msg) = execute_approved(&req.action, &req.target, approved, &mut ctx);
 
@@ -462,6 +516,70 @@ fn dispatch_request(
     }
 }
 
+fn load_or_create_api_token(data_dir: &Path) -> Result<String, String> {
+    if let Ok(token) = std::env::var("AIBOX_API_TOKEN") {
+        if !token.is_empty() {
+            return Ok(token);
+        }
+        return Err("AIBOX_API_TOKEN must not be empty".to_string());
+    }
+
+    fs::create_dir_all(data_dir).map_err(|e| format!("failed to create data dir: {}", e))?;
+    let path = data_dir.join("api.token");
+    match fs::read_to_string(&path) {
+        Ok(token) if !token.trim().is_empty() => return Ok(token.trim().to_string()),
+        Ok(_) => return Err("api.token is empty".to_string()),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("failed to read api.token: {}", e));
+        }
+        Err(_) => {}
+    }
+
+    let token = hex_encode(&random_bytes::<32>()?);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| format!("failed to create api.token: {}", e))?;
+    file.write_all(token.as_bytes())
+        .map_err(|e| format!("failed to write api.token: {}", e))?;
+    Ok(token)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut difference = a.len() ^ b.len();
+    for (i, expected_byte) in b.iter().enumerate() {
+        difference |= usize::from(a.get(i).copied().unwrap_or(0) ^ expected_byte);
+    }
+    difference == 0
+}
+
+fn validate_request(req: &ParsedRequest, token: &str, port: u16) -> Option<HttpResponse> {
+    let host = req.headers.get("host").map(String::as_str).unwrap_or("");
+    if host != format!("127.0.0.1:{}", port) && host != format!("localhost:{}", port) {
+        return Some(HttpResponse::err_json(403, "Forbidden", "invalid Host header"));
+    }
+
+    let (path, _) = req.target.split_once('?').unwrap_or((&req.target, ""));
+    let is_public_health = req.method == "GET" && path == "/api/health";
+    if path.starts_with("/api/") && !is_public_health {
+        let expected = req.headers.get("authorization").and_then(|value| value.strip_prefix("Bearer "));
+        if !expected.is_some_and(|candidate| constant_time_eq(candidate.as_bytes(), token.as_bytes())) {
+            return Some(HttpResponse::err_json(401, "Unauthorized", "authentication required"));
+        }
+    }
+
+    if req.method == "POST" {
+        let content_type = req.headers.get("content-type").map(String::as_str).unwrap_or("");
+        let mime = content_type.split(';').next().unwrap_or("").trim();
+        if !mime.eq_ignore_ascii_case("application/json") {
+            return Some(HttpResponse::err_json(415, "Unsupported Media Type", "Content-Type must be application/json"));
+        }
+    }
+    None
+}
+
 fn serve_static(path: &str, state: &Arc<Mutex<AppState>>) -> HttpResponse {
     let rel = match path {
         "/" | "/index.html" => "index.html",
@@ -500,6 +618,7 @@ fn serve_static(path: &str, state: &Arc<Mutex<AppState>>) -> HttpResponse {
 mod tests {
     use super::*;
     use crate::util::now_unix_secs;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn test_http_api_end_to_end_dispatch() {
@@ -569,5 +688,52 @@ mod tests {
         assert_eq!(r.status, 200);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_request_authentication_host_and_content_type() {
+        let dir = std::env::temp_dir().join(format!("aibox_auth_test_{}", now_unix_secs()));
+        let _ = fs::remove_dir_all(&dir);
+        let state = Arc::new(Mutex::new(AppState::new(&dir, Path::new("webui")).unwrap()));
+        let token = state.lock().unwrap().api_token.clone();
+        assert_eq!(fs::metadata(dir.join("api.token")).unwrap().permissions().mode() & 0o777, 0o600);
+        let request = |method: &str, target: &str, host: &str, authorization: Option<&str>, content_type: Option<&str>| {
+            let mut headers = std::collections::HashMap::from([("host".to_string(), host.to_string())]);
+            if let Some(value) = authorization { headers.insert("authorization".to_string(), value.to_string()); }
+            if let Some(value) = content_type { headers.insert("content-type".to_string(), value.to_string()); }
+            ParsedRequest { method: method.to_string(), target: target.to_string(), body: "{}".to_string(), headers }
+        };
+
+        for authorization in [None, Some("Bearer wrong")] {
+            let req = request("GET", "/api/status", "127.0.0.1:8080", authorization, None);
+            assert_eq!(validate_request(&req, &token, 8080).unwrap().status, 401);
+        }
+        let req = request("GET", "/api/status", "127.0.0.1:8080", Some(&format!("Bearer {}", token)), None);
+        assert!(validate_request(&req, &token, 8080).is_none());
+        assert_eq!(dispatch_request(&req.method, &req.target, &req.body, &state).status, 200);
+
+        let req = request("GET", "/api/status", "evil.example", Some(&format!("Bearer {}", token)), None);
+        assert_eq!(validate_request(&req, &token, 8080).unwrap().status, 403);
+        let req = request("POST", "/api/memory", "localhost:8080", Some(&format!("Bearer {}", token)), Some("text/plain"));
+        assert_eq!(validate_request(&req, &token, 8080).unwrap().status, 415);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_request_body_limit_returns_413() {
+        use std::net::SocketAddr;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            match read_http_request(&mut stream) {
+                Err(response) => response.status,
+                Ok(_) => 200,
+            }
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        write!(client, "POST /api/memory HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: {}\r\n\r\n", addr.port(), 1024 * 1024 + 1).unwrap();
+        assert_eq!(server.join().unwrap(), 413);
     }
 }

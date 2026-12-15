@@ -1,9 +1,10 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::json::{parse_json, JsonValue};
-use crate::util::{hex_decode, hex_encode, hmac_sha256, now_iso8601, sha256};
+use crate::util::{hex_decode, hex_encode, hmac_sha256, now_iso8601, random_bytes, sha256};
 
 const MAGIC: &[u8; 6] = b"AIBOX1";
 
@@ -36,7 +37,6 @@ pub struct MemoryStore {
     enc_path: PathBuf,
     master_key: [u8; 32],
     entries: Vec<MemoryEntry>,
-    nonce_counter: u64,
 }
 
 impl MemoryStore {
@@ -51,7 +51,6 @@ impl MemoryStore {
             enc_path,
             master_key,
             entries: Vec::new(),
-            nonce_counter: 1,
         };
 
         if store.enc_path.exists() {
@@ -106,10 +105,11 @@ impl MemoryStore {
         let arr = JsonValue::Array(self.entries.iter().map(|e| e.to_json()).collect());
         let plaintext = arr.to_json_string().into_bytes();
 
-        let nonce = self.next_nonce();
+        let nonce = self.next_nonce()?;
         let enc_key = hmac_sha256(&self.master_key, b"aibox-enc-v1");
         let mac_key = hmac_sha256(&self.master_key, b"aibox-mac-v1");
 
+        // TODO: replace this construction with ChaCha20-Poly1305 from a vetted crate.
         let ciphertext = xor_keystream(&enc_key, &nonce, &plaintext);
 
         let mut mac_input = Vec::with_capacity(16 + ciphertext.len());
@@ -165,20 +165,8 @@ impl MemoryStore {
         Ok(())
     }
 
-    fn next_nonce(&mut self) -> [u8; 16] {
-        self.nonce_counter += 1;
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let mut seed = Vec::with_capacity(32);
-        seed.extend_from_slice(&nanos.to_le_bytes());
-        seed.extend_from_slice(&self.nonce_counter.to_le_bytes());
-        seed.extend_from_slice(&std::process::id().to_le_bytes());
-        let h = sha256(&seed);
-        let mut nonce = [0u8; 16];
-        nonce.copy_from_slice(&h[..16]);
-        nonce
+    fn next_nonce(&mut self) -> Result<[u8; 16], String> {
+        random_bytes::<16>()
     }
 }
 
@@ -206,38 +194,61 @@ fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
 }
 
 fn load_or_create_key(data_dir: &Path) -> Result<[u8; 32], String> {
+    if let Ok(key_path) = std::env::var("AIBOX_MEMORY_KEY_FILE") {
+        if !key_path.trim().is_empty() {
+            return load_key_file(Path::new(&key_path));
+        }
+    }
+
     if let Ok(env_key) = std::env::var("AIBOX_MEMORY_KEY") {
         if !env_key.trim().is_empty() {
             return Ok(sha256(env_key.as_bytes()));
         }
     }
 
-    let key_path = data_dir.join("memory.key");
-    if key_path.exists() {
-        let hex = fs::read_to_string(&key_path)
-            .map_err(|e| format!("failed to read memory.key: {}", e))?;
-        let bytes = hex_decode(&hex)?;
-        if bytes.len() == 32 {
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&bytes);
-            return Ok(key);
-        }
+    load_or_create_key_at_path(&data_dir.join("memory.key"))
+}
+
+fn load_or_create_key_at_path(key_path: &Path) -> Result<[u8; 32], String> {
+    match load_key_file(key_path) {
+        Ok(key) => return Ok(key),
+        Err(e) if key_path.exists() => return Err(e),
+        Err(_) => {}
     }
 
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let mut entropy = Vec::new();
-    entropy.extend_from_slice(&nanos.to_le_bytes());
-    entropy.extend_from_slice(&std::process::id().to_le_bytes());
-    let stack_var = 0u64;
-    let ptr_val = &stack_var as *const u64 as usize;
-    entropy.extend_from_slice(&ptr_val.to_le_bytes());
-    let key = sha256(&entropy);
-
-    fs::write(&key_path, hex_encode(&key))
+    let key = random_bytes::<32>()?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(key_path)
+        .map_err(|e| format!("failed to create memory.key: {}", e))?;
+    file.write_all(hex_encode(&key).as_bytes())
         .map_err(|e| format!("failed to write memory.key: {}", e))?;
+    Ok(key)
+}
+
+fn load_key_file(key_path: &Path) -> Result<[u8; 32], String> {
+    let metadata = fs::metadata(key_path)
+        .map_err(|e| format!("failed to read memory.key metadata: {}", e))?;
+    if metadata.permissions().mode() & 0o077 != 0 {
+        return Err(format!(
+            "memory key {} has group/world permissions; fix with: chmod 600 {}",
+            key_path.display(),
+            key_path.display()
+        ));
+    }
+    let bytes = fs::read(key_path).map_err(|e| format!("failed to read memory.key: {}", e))?;
+    let decoded = if bytes.len() == 32 {
+        bytes
+    } else {
+        hex_decode(std::str::from_utf8(&bytes).map_err(|_| "memory.key is not valid UTF-8".to_string())?)?
+    };
+    if decoded.len() != 32 {
+        return Err("memory.key must contain exactly 32 random bytes or 64 hex characters".to_string());
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&decoded);
     Ok(key)
 }
 
@@ -277,6 +288,21 @@ mod tests {
         fs::write(dir.join("memory.enc"), tampered).unwrap();
         assert!(MemoryStore::new(&dir).is_err());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_memory_key_permissions_are_restricted() {
+        let dir = std::env::temp_dir().join(format!("aibox_key_mode_{}", now_unix_secs()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let key_path = dir.join("memory.key");
+        load_or_create_key_at_path(&key_path).unwrap();
+        assert_eq!(fs::metadata(&key_path).unwrap().permissions().mode() & 0o777, 0o600);
+
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o640)).unwrap();
+        let err = load_or_create_key_at_path(&key_path).unwrap_err();
+        assert!(err.contains("chmod 600"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

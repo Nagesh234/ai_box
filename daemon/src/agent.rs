@@ -13,6 +13,8 @@ pub struct AgentContext<'a> {
     pub snapshots: &'a mut SnapshotManager,
     pub memory: &'a mut MemoryStore,
     pub router: &'a ModelRouter,
+    pub defer_router: bool,
+    pub pending_router_call: Option<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -144,9 +146,23 @@ pub fn run_prompt(prompt: &str, ctx: &mut AgentContext<'_>) -> AgentRunResult {
         PolicyDecision::Ask => {
             let target = intent.target();
             let desc = format!("High-risk action '{}' on '{}'", action, target);
-            let req = ctx
+            let req = match ctx
                 .policy
-                .enqueue_approval(action, &desc, risk, trimmed, &target);
+                .enqueue_approval(action, &desc, risk, trimmed, &target)
+            {
+                Ok(req) => req,
+                Err(e) => return AgentRunResult {
+                    status: "error".to_string(),
+                    action: action.to_string(),
+                    risk: risk.as_str().to_string(),
+                    decision: "ask".to_string(),
+                    reply: format!("Could not create approval request: {}", e),
+                    model_mode: ctx.router.mode().to_string(),
+                    snapshot_id: None,
+                    approval_id: None,
+                    audit_id: None,
+                },
+            };
             let summary = format!(
                 "Paused '{}' for human approval ({}): {}",
                 action, req.id, trimmed
@@ -251,15 +267,21 @@ fn execute_allowed(
                 .audit
                 .record(action, risk.as_str(), "allowed", Some(snap.id.clone()), &summary)
                 .ok();
-            let router_resp = ctx.router.generate(prompt, &summary);
+            let (reply, model_mode) = if ctx.defer_router {
+                ctx.pending_router_call = Some((prompt.to_string(), summary.clone()));
+                (summary.clone(), ctx.router.mode().to_string())
+            } else {
+                let router_resp = ctx.router.generate(prompt, &summary);
+                (router_resp.reply, router_resp.mode)
+            };
 
             AgentRunResult {
                 status: "completed".to_string(),
                 action: action.to_string(),
                 risk: risk.as_str().to_string(),
                 decision: "allow".to_string(),
-                reply: router_resp.reply,
-                model_mode: router_resp.mode,
+                reply,
+                model_mode,
                 snapshot_id: Some(snap.id),
                 approval_id: None,
                 audit_id: aud.map(|a| a.id),
@@ -359,8 +381,14 @@ fn execute_allowed(
             }
         }
         ParsedIntent::Chat => {
-            let resp = ctx.router.generate(prompt, "");
-            let summary = format!("Chat response via {} for prompt '{}'", resp.mode, prompt);
+            let (reply, model_mode) = if ctx.defer_router {
+                ctx.pending_router_call = Some((prompt.to_string(), String::new()));
+                (String::new(), ctx.router.mode().to_string())
+            } else {
+                let resp = ctx.router.generate(prompt, "");
+                (resp.reply, resp.mode)
+            };
+            let summary = format!("Chat response via {} for prompt '{}'", model_mode, prompt);
             let aud = ctx
                 .audit
                 .record(action, risk.as_str(), "allowed", None, &summary)
@@ -370,8 +398,8 @@ fn execute_allowed(
                 action: action.to_string(),
                 risk: risk.as_str().to_string(),
                 decision: "allow".to_string(),
-                reply: resp.reply,
-                model_mode: resp.mode,
+                reply,
+                model_mode,
                 snapshot_id: None,
                 approval_id: None,
                 audit_id: aud.map(|a| a.id),
@@ -610,6 +638,8 @@ mod tests {
             snapshots: &mut snapshots,
             memory: &mut memory,
             router: &router,
+            defer_router: false,
+            pending_router_call: None,
         };
 
         // 1. Safe write -> creates snapshot + writes file + audits

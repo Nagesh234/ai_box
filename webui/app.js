@@ -10,11 +10,24 @@
     status: null,
   };
 
+  const fragment = new URLSearchParams(window.location.hash.slice(1));
+  const fragmentToken = fragment.get("token");
+  if (fragmentToken) {
+    sessionStorage.setItem("aibox_api_token", fragmentToken);
+    history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+  }
+  const apiToken = sessionStorage.getItem("aibox_api_token") || "";
+
   // --- Helpers ---
   async function api(path, options = {}) {
+    const headers = {
+      "Content-Type": "application/json",
+      ...(options.headers || {}),
+      ...(apiToken ? { Authorization: `Bearer ${apiToken}` } : {}),
+    };
     const res = await fetch(path, {
-      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
       ...options,
+      headers,
     });
     const text = await res.text();
     let data = {};

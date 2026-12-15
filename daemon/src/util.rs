@@ -1,4 +1,14 @@
+use std::fs::File;
+use std::io::Read;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
+    let mut bytes = [0u8; N];
+    File::open("/dev/urandom")
+        .and_then(|mut source| source.read_exact(&mut bytes))
+        .map_err(|e| format!("failed to read /dev/urandom: {}", e))?;
+    Ok(bytes)
+}
 
 pub fn now_unix_secs() -> u64 {
     SystemTime::now()

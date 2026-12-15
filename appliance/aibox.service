@@ -11,8 +11,10 @@ Group=aibox
 WorkingDirectory=/var/lib/aibox
 ExecStart=/usr/local/bin/aibox-daemon
 
-# Environment configuration (override AIBOX_ADDR, AIBOX_MEMORY_KEY, etc.)
+# Environment configuration (override AIBOX_ADDR, AIBOX_MEMORY_KEY_FILE, etc.)
 Environment=AIBOX_ADDR=127.0.0.1:8080
+Environment=AIBOX_DATA_DIR=/var/lib/aibox
+Environment=AIBOX_WEBUI_DIR=/usr/local/share/aibox/webui
 EnvironmentFile=-/etc/aibox/env
 
 # Filesystem & Privilege Sandboxing
@@ -32,6 +34,8 @@ PrivateDevices=yes
 
 # Network & Address Family Restrictions
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1
 
 # Resource Limits
 LimitNOFILE=4096

@@ -72,6 +72,8 @@
 
     environment = {
       AIBOX_ADDR = "0.0.0.0:8080";
+      AIBOX_DATA_DIR = "/var/lib/aibox";
+      AIBOX_WEBUI_DIR = "/usr/local/share/aibox/webui";
     };
 
     serviceConfig = {
@@ -79,7 +81,7 @@
       User = "aibox";
       Group = "aibox";
       WorkingDirectory = "/var/lib/aibox";
-      ExecStart = "/opt/aibox/aibox-daemon";
+      ExecStart = "/usr/local/bin/aibox-daemon";
 
       # Systemd Sandboxing
       NoNewPrivileges = true;
@@ -95,6 +97,8 @@
       LockPersonality = true;
       PrivateDevices = true;
       RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
+      IPAddressDeny = "any";
+      IPAddressAllow = "127.0.0.1";
 
       Restart = "on-failure";
       RestartSec = "3s";

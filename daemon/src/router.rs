@@ -11,6 +11,7 @@ pub struct RouterResponse {
     pub reply: String,
 }
 
+#[derive(Clone)]
 pub struct ModelRouter {
     llama_url: Option<String>,
     cloud_url: Option<String>,

@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import sys
+from pathlib import Path
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -19,6 +20,19 @@ def get_base_url(cli_url: Optional[str]) -> str:
     return url.rstrip("/")
 
 
+def get_api_token() -> str:
+    token = os.environ.get("AIBOX_API_TOKEN")
+    if token:
+        return token
+    data_dir = Path(os.environ.get("AIBOX_DATA_DIR", "data"))
+    token_path = data_dir / "api.token"
+    try:
+        return token_path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        print(f"Cannot read API token from {token_path}: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
 def api_request(
     base_url: str,
     method: str,
@@ -28,7 +42,7 @@ def api_request(
 ) -> Any:
     url = f"{base_url}{path}"
     data = None
-    headers = {"Accept": "application/json"}
+    headers = {"Accept": "application/json", "Authorization": f"Bearer {get_api_token()}"}
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
