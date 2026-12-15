@@ -1,0 +1,45 @@
+[Unit]
+Description=AI Box Local Agent Appliance Daemon
+Documentation=https://github.com/local/aibox
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=aibox
+Group=aibox
+WorkingDirectory=/var/lib/aibox
+ExecStart=/usr/local/bin/aibox-daemon
+
+# Environment configuration (override AIBOX_ADDR, AIBOX_MEMORY_KEY, etc.)
+Environment=AIBOX_ADDR=127.0.0.1:8080
+EnvironmentFile=-/etc/aibox/env
+
+# Filesystem & Privilege Sandboxing
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/aibox
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+PrivateDevices=yes
+
+# Network & Address Family Restrictions
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+# Resource Limits
+LimitNOFILE=4096
+MemoryMax=1G
+TasksMax=128
+
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Box Control Panel</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">AI</div>
+        <div>
+          <h1>AI Box Control Panel</h1>
+          <p class="subtitle">Local-First Policy Firewall &amp; Sandbox Appliance</p>
+        </div>
+      </div>
+
+      <div class="topbar-meta">
+        <span id="health-badge" class="badge badge-neutral">Connecting...</span>
+        <span id="router-badge" class="badge badge-info" title="Active Model Router">Router: —</span>
+        <span id="uptime-badge" class="badge badge-neutral" title="Daemon Uptime">Uptime: —</span>
+        <button id="refresh-all-btn" class="btn btn-secondary btn-sm" type="button" title="Refresh all panels">Refresh</button>
+      </div>
+    </header>
+
+    <section class="stats-bar" aria-label="System Overview">
+      <div class="stat-card">
+        <span class="stat-label">Audit Events</span>
+        <strong id="stat-audit" class="stat-value">0</strong>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Pending Approvals</span>
+        <strong id="stat-approvals" class="stat-value">0</strong>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Snapshots</span>
+        <strong id="stat-snapshots" class="stat-value">0</strong>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Encrypted Memory</span>
+        <strong id="stat-memory" class="stat-value">0</strong>
+      </div>
+    </section>
+
+    <nav class="tabs" role="tablist" aria-label="Control Panel Sections">
+      <button class="tab-btn active" role="tab" aria-selected="true" data-tab="console" type="button">
+        Agent Console
+      </button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="approvals" type="button">
+        Approvals &amp; Policy
+        <span id="tab-approvals-count" class="tab-pill hidden">0</span>
+      </button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="audit" type="button">
+        Audit Log &amp; Undo
+      </button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="memory" type="button">
+        Encrypted Memory
+      </button>
+    </nav>
+
+    <main class="main-content">
+      <!-- Panel 1: Agent Console -->
+      <section id="panel-console" class="panel active" role="tabpanel">
+        <div class="panel-header">
+          <div>
+            <h2>Agent Console</h2>
+            <p class="panel-desc">Execute prompts inside the policy-guarded sandbox. High-risk actions pause for human approval.</p>
+          </div>
+          <div class="router-pill-wrap">
+            <span class="muted">Active Route:</span>
+            <span id="console-router-badge" class="badge badge-info">—</span>
+          </div>
+        </div>
+
+        <form id="agent-form" class="card console-form">
+          <label for="prompt-input" class="field-label">Prompt</label>
+          <textarea
+            id="prompt-input"
+            rows="4"
+            placeholder="e.g., write note to notes.txt: Meeting at 3pm in room B"
+            required
+          ></textarea>
+
+          <div class="examples-row">
+            <span class="examples-label">Quick examples:</span>
+            <button type="button" class="chip-btn" data-prompt="write note to sandbox/note.txt: AI Box local test note">Write note</button>
+            <button type="button" class="chip-btn" data-prompt="read file sandbox/note.txt">Read note</button>
+            <button type="button" class="chip-btn" data-prompt="run shell command: ls -la /etc">Risky shell check</button>
+            <button type="button" class="chip-btn" data-prompt="fetch external url https://example.com">Network request</button>
+            <button type="button" class="chip-btn" data-prompt="search memory for preference">Memory lookup</button>
+          </div>
+
+          <div class="form-actions">
+            <span class="hint">Tip: Press <kbd>Ctrl</kbd>+<kbd>Enter</kbd> to run</span>
+            <button id="run-agent-btn" type="submit" class="btn btn-primary">Run Prompt</button>
+          </div>
+        </form>
+
+        <div id="agent-output-card" class="card output-card hidden">
+          <div class="output-header">
+            <h3>Agent Response</h3>
+            <div id="agent-output-badges" class="badge-group"></div>
+          </div>
+          <p id="agent-output-message" class="output-message"></p>
+          <div id="agent-approval-cta" class="approval-cta hidden">
+            <span>This action requires your approval before execution.</span>
+            <button id="goto-approvals-btn" type="button" class="btn btn-warning btn-sm">Review in Approvals</button>
+          </div>
+          <details class="raw-json-details">
+            <summary>Raw JSON response</summary>
+            <pre id="agent-output-raw" class="code-block"></pre>
+          </details>
+        </div>
+      </section>
+
+      <!-- Panel 2: Approvals & Policy -->
+      <section id="panel-approvals" class="panel" role="tabpanel">
+        <div class="panel-header">
+          <div>
+            <h2>Pending Approvals</h2>
+            <p class="panel-desc">High-risk actions paused by the Policy Firewall awaiting explicit human decision.</p>
+          </div>
+          <button id="refresh-approvals-btn" type="button" class="btn btn-secondary btn-sm">Refresh</button>
+        </div>
+
+        <div id="approvals-list" class="stack-list">
+          <div class="empty-state">Loading pending approvals...</div>
+        </div>
+
+        <div class="panel-header section-divider">
+          <div>
+            <h2>Policy Firewall Rules</h2>
+            <p class="panel-desc">Deterministic rules evaluated before any agent action executes.</p>
+          </div>
+        </div>
+
+        <div class="card table-card">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Rule / Action</th>
+                <th>Risk Level</th>
+                <th>Decision</th>
+                <th>Description</th>
+              </tr>
+            </thead>
+            <tbody id="policy-table-body">
+              <tr>
+                <td colspan="4" class="empty-cell">Loading policy rules...</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Panel 3: Audit Log & Undo -->
+      <section id="panel-audit" class="panel" role="tabpanel">
+        <div class="panel-header">
+          <div>
+            <h2>Audit Log &amp; Undo</h2>
+            <p class="panel-desc">Append-only plain-language timeline. Snapshot-backed mutations can be rolled back in one click.</p>
+          </div>
+          <div class="header-actions">
+            <input id="audit-filter-input" type="search" class="input-sm" placeholder="Filter audit log..." />
+            <button id="refresh-audit-btn" type="button" class="btn btn-secondary btn-sm">Refresh</button>
+          </div>
+        </div>
+
+        <div id="audit-timeline" class="timeline-list">
+          <div class="empty-state">Loading audit log...</div>
+        </div>
+
+        <div class="panel-header section-divider">
+          <div>
+            <h2>Available Snapshots</h2>
+            <p class="panel-desc">Saved file states prior to sandbox mutations.</p>
+          </div>
+        </div>
+
+        <div id="snapshots-list" class="stack-list">
+          <div class="empty-state">Loading snapshots...</div>
+        </div>
+      </section>
+
+      <!-- Panel 4: Encrypted Memory -->
+      <section id="panel-memory" class="panel" role="tabpanel">
+        <div class="panel-header">
+          <div>
+            <h2>Encrypted Personal Memory</h2>
+            <p class="panel-desc">Key/value facts stored encrypted at rest on the appliance.</p>
+          </div>
+          <button id="refresh-memory-btn" type="button" class="btn btn-secondary btn-sm">Refresh</button>
+        </div>
+
+        <form id="memory-form" class="card memory-form">
+          <div class="form-grid">
+            <div>
+              <label for="memory-key" class="field-label">Key</label>
+              <input id="memory-key" type="text" placeholder="e.g., preferred_editor" required />
+            </div>
+            <div>
+              <label for="memory-value" class="field-label">Value</label>
+              <input id="memory-value" type="text" placeholder="e.g., neovim" required />
+            </div>
+          </div>
+          <div class="form-actions">
+            <span class="hint">Encrypted with daemon key before disk write</span>
+            <button type="submit" class="btn btn-primary">Save Memory</button>
+          </div>
+        </form>
+
+        <div class="card">
+          <div class="memory-search-bar">
+            <input id="memory-search-input" type="search" placeholder="Search memory keys or values..." />
+          </div>
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Key</th>
+                <th>Value</th>
+                <th>Updated</th>
+              </tr>
+            </thead>
+            <tbody id="memory-table-body">
+              <tr>
+                <td colspan="3" class="empty-cell">Loading encrypted memory...</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

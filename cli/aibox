@@ -1,0 +1,336 @@
+#!/usr/bin/env python3
+"""AI Box CLI - Stdlib-only command-line client for the AI Box daemon."""
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Optional
+
+
+DEFAULT_URL = "http://127.0.0.1:8080"
+
+
+def get_base_url(cli_url: Optional[str]) -> str:
+    url = cli_url or os.environ.get("AIBOX_URL") or DEFAULT_URL
+    return url.rstrip("/")
+
+
+def api_request(
+    base_url: str,
+    method: str,
+    path: str,
+    payload: Optional[dict[str, Any]] = None,
+    timeout: float = 30.0,
+) -> Any:
+    url = f"{base_url}{path}"
+    data = None
+    headers = {"Accept": "application/json"}
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            if not raw.strip():
+                return {}
+            try:
+                return json.loads(raw)
+            except json.JSONDecodeError:
+                return {"raw": raw}
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        try:
+            err_json = json.loads(body)
+            msg = err_json.get("error") or err_json.get("message") or body
+        except json.JSONDecodeError:
+            msg = body or exc.reason
+        print(f"HTTP {exc.code} error from {url}: {msg}", file=sys.stderr)
+        sys.exit(1)
+    except urllib.error.URLError as exc:
+        print(
+            f"Connection error to {url}: {exc.reason}\n"
+            f"Is the AI Box daemon running? (Check --url or AIBOX_URL)",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+
+def print_output(data: Any, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(data, indent=2))
+        return
+
+    if isinstance(data, dict):
+        for key, value in data.items():
+            if isinstance(value, (dict, list)):
+                print(f"{key}: {json.dumps(value, indent=2)}")
+            else:
+                print(f"{key}: {value}")
+    elif isinstance(data, list):
+        if not data:
+            print("(empty)")
+            return
+        for item in data:
+            if isinstance(item, dict):
+                parts = [f"{k}={v}" for k, v in item.items()]
+                print("  " + " | ".join(parts))
+            else:
+                print(f"  {item}")
+    else:
+        print(data)
+
+
+def extract_list(data: Any, candidate_keys: tuple[str, ...]) -> list[Any]:
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        for key in candidate_keys:
+            if key in data and isinstance(data[key], list):
+                return data[key]
+    return []
+
+
+def cmd_status(base_url: str, args: argparse.Namespace) -> None:
+    data = api_request(base_url, "GET", "/api/status")
+    print_output(data, args.json)
+
+
+def cmd_run(base_url: str, args: argparse.Namespace) -> None:
+    prompt = " ".join(args.prompt)
+    data = api_request(base_url, "POST", "/api/agent/run", {"prompt": prompt})
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return
+
+    if isinstance(data, dict):
+        status = data.get("status") or data.get("decision")
+        if status:
+            print(f"Status: {status}")
+        if "model_mode" in data or "model" in data or "router_mode" in data:
+            print(f"Model: {data.get('model_mode') or data.get('model') or data.get('router_mode')}")
+        if "reply" in data or "response" in data or "output" in data or "message" in data:
+            print(f"Response: {data.get('reply') or data.get('response') or data.get('output') or data.get('message')}")
+        if "approval_id" in data and data["approval_id"]:
+            print(f"Approval Required ID: {data['approval_id']}")
+        if "snapshot_id" in data and data["snapshot_id"]:
+            print(f"Snapshot ID: {data['snapshot_id']}")
+        known = {"status", "decision", "model", "model_mode", "router_mode", "reply", "response", "output", "message", "approval_id", "snapshot_id"}
+        extras = {k: v for k, v in data.items() if k not in known}
+        if extras:
+            print_output(extras, False)
+    else:
+        print_output(data, False)
+
+
+def cmd_audit(base_url: str, args: argparse.Namespace) -> None:
+    data = api_request(base_url, "GET", "/api/audit")
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return
+    entries = extract_list(data, ("entries", "audit", "logs", "items"))
+    if not entries and isinstance(data, dict):
+        print_output(data, False)
+        return
+    if not entries:
+        print("No audit entries.")
+        return
+    for entry in entries:
+        if isinstance(entry, dict):
+            ts = entry.get("timestamp", "-")
+            risk = entry.get("risk", "-")
+            decision = entry.get("decision", "-")
+            action = entry.get("action", "-")
+            snap = entry.get("snapshot_id") or "-"
+            print(f"[{ts}] risk={risk} decision={decision} snapshot={snap} | {action}")
+        else:
+            print(entry)
+
+
+def cmd_approvals(base_url: str, args: argparse.Namespace) -> None:
+    data = api_request(base_url, "GET", "/api/approvals")
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return
+    items = extract_list(data, ("approvals", "pending", "items"))
+    if not items and isinstance(data, dict):
+        print_output(data, False)
+        return
+    if not items:
+        print("No pending approvals.")
+        return
+    for item in items:
+        if isinstance(item, dict):
+            aid = item.get("id", "-")
+            status = item.get("status", "pending")
+            risk = item.get("risk", "High")
+            action = item.get("action") or item.get("prompt") or item.get("description") or "-"
+            print(f"ID={aid} status={status} risk={risk} | {action}")
+        else:
+            print(item)
+
+
+def cmd_decide(base_url: str, args: argparse.Namespace, approved: bool) -> None:
+    aid = urllib.parse.quote(str(args.id), safe="")
+    data = api_request(
+        base_url,
+        "POST",
+        f"/api/approvals/{aid}/decide",
+        {"approved": approved},
+    )
+    print_output(data, args.json)
+
+
+def cmd_undo(base_url: str, args: argparse.Namespace) -> None:
+    sid = urllib.parse.quote(str(args.id), safe="")
+    data = api_request(base_url, "POST", f"/api/undo/{sid}", {})
+    print_output(data, args.json)
+
+
+def cmd_snapshots(base_url: str, args: argparse.Namespace) -> None:
+    data = api_request(base_url, "GET", "/api/snapshots")
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return
+    items = extract_list(data, ("snapshots", "items"))
+    if not items and isinstance(data, dict):
+        print_output(data, False)
+        return
+    if not items:
+        print("No snapshots.")
+        return
+    for item in items:
+        print_output(item if not isinstance(item, dict) else item, False)
+        if isinstance(item, dict):
+            print("---")
+
+
+def cmd_memory_list(base_url: str, args: argparse.Namespace) -> None:
+    path = "/api/memory"
+    if args.query:
+        path += "?" + urllib.parse.urlencode({"q": args.query})
+    data = api_request(base_url, "GET", path)
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return
+    items = extract_list(data, ("entries", "memory", "items"))
+    if not items and isinstance(data, dict):
+        print_output(data, False)
+        return
+    if not items:
+        print("No memory entries.")
+        return
+    for item in items:
+        if isinstance(item, dict):
+            key = item.get("key", "-")
+            val = item.get("value", "-")
+            print(f"{key}: {val}")
+        else:
+            print(item)
+
+
+def cmd_memory_add(base_url: str, args: argparse.Namespace) -> None:
+    value = " ".join(args.value)
+    data = api_request(
+        base_url,
+        "POST",
+        "/api/memory",
+        {"key": args.key, "value": value},
+    )
+    print_output(data, args.json)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="aibox",
+        description="CLI client for the AI Box local agent appliance daemon.",
+    )
+    parser.add_argument(
+        "--url",
+        help=f"Daemon base URL (overrides AIBOX_URL, default {DEFAULT_URL})",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output raw JSON responses",
+    )
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # status
+    subparsers.add_parser("status", help="Show daemon status and counts")
+
+    # run
+    p_run = subparsers.add_parser("run", help="Run an agent prompt")
+    p_run.add_argument("prompt", nargs="+", help="Prompt text to send to the agent")
+
+    # audit
+    subparsers.add_parser("audit", help="List audit log entries")
+
+    # approvals
+    subparsers.add_parser("approvals", help="List pending high-risk approvals")
+
+    # approve
+    p_approve = subparsers.add_parser("approve", help="Approve a pending action")
+    p_approve.add_argument("id", help="Approval ID")
+
+    # deny
+    p_deny = subparsers.add_parser("deny", help="Deny a pending action")
+    p_deny.add_argument("id", help="Approval ID")
+
+    # undo
+    p_undo = subparsers.add_parser("undo", help="Roll back a snapshot by ID")
+    p_undo.add_argument("id", help="Snapshot ID")
+
+    # snapshots
+    subparsers.add_parser("snapshots", help="List available snapshots")
+
+    # memory
+    p_mem = subparsers.add_parser("memory", help="Manage encrypted personal memory")
+    mem_sub = p_mem.add_subparsers(dest="memory_command", required=True)
+
+    p_mem_list = mem_sub.add_parser("list", help="List memory entries")
+    p_mem_list.add_argument("--query", "-q", help="Optional search query")
+
+    p_mem_add = mem_sub.add_parser("add", help="Add a memory entry")
+    p_mem_add.add_argument("key", help="Memory key")
+    p_mem_add.add_argument("value", nargs="+", help="Memory value")
+
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    base_url = get_base_url(args.url)
+
+    if args.command == "status":
+        cmd_status(base_url, args)
+    elif args.command == "run":
+        cmd_run(base_url, args)
+    elif args.command == "audit":
+        cmd_audit(base_url, args)
+    elif args.command == "approvals":
+        cmd_approvals(base_url, args)
+    elif args.command == "approve":
+        cmd_decide(base_url, args, approved=True)
+    elif args.command == "deny":
+        cmd_decide(base_url, args, approved=False)
+    elif args.command == "undo":
+        cmd_undo(base_url, args)
+    elif args.command == "snapshots":
+        cmd_snapshots(base_url, args)
+    elif args.command == "memory":
+        if args.memory_command == "list":
+            cmd_memory_list(base_url, args)
+        elif args.memory_command == "add":
+            cmd_memory_add(base_url, args)
+
+
+if __name__ == "__main__":
+    main()

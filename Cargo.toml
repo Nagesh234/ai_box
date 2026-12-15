@@ -1,0 +1,9 @@
+[package]
+name = "aibox-daemon"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency AI Box security daemon with policy firewall, audit log, snapshots, and encrypted memory"
+
+[[bin]]
+name = "aibox-daemon"
+path = "daemon/src/main.rs"
