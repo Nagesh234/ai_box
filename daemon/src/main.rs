@@ -11,6 +11,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -141,14 +142,22 @@ fn main() {
                 }
                 let state = Arc::clone(&state);
                 let port = addr.rsplit_once(':').and_then(|(_, p)| p.parse().ok()).unwrap_or(8080);
-                let active_connections = Arc::clone(&active_connections);
+                let connection_guard = ConnectionGuard(Arc::clone(&active_connections));
                 thread::spawn(move || {
+                    let _connection_guard = connection_guard;
                     handle_connection(stream, state, port);
-                    active_connections.fetch_sub(1, Ordering::AcqRel);
                 });
             }
             Err(e) => eprintln!("Connection accept error: {}", e),
         }
+    }
+}
+
+struct ConnectionGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -163,13 +172,11 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<AppState>>, port: u
         }
     };
 
-    let token = match state.lock() {
-        Ok(s) => s.api_token.clone(),
-        Err(_) => {
-            write_http_response(&mut stream, &HttpResponse::err_json(500, "Internal Server Error", "state lock poisoned"));
-            return;
-        }
-    };
+    let token = state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .api_token
+        .clone();
     if let Some(resp) = validate_request(&req, &token, port) {
         write_http_response(&mut stream, &resp);
         return;
@@ -186,14 +193,14 @@ struct ParsedRequest {
 }
 
 fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, HttpResponse> {
+    const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
+    let deadline = Instant::now() + REQUEST_DEADLINE;
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 2048];
     let header_end;
 
     loop {
-        let n = stream
-            .read(&mut chunk)
-            .map_err(|e| HttpResponse::err_json(400, "Bad Request", &format!("read error: {}", e)))?;
+        let n = read_request_chunk(stream, &mut chunk, deadline, "read error")?;
         if n == 0 {
             return Err(HttpResponse::err_json(400, "Bad Request", "eof before headers"));
         }
@@ -240,9 +247,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, HttpRespon
 
     let mut body_bytes = buf[header_end..].to_vec();
     while body_bytes.len() < content_length {
-        let n = stream
-            .read(&mut chunk)
-            .map_err(|e| HttpResponse::err_json(400, "Bad Request", &format!("body read error: {}", e)))?;
+        let n = read_request_chunk(stream, &mut chunk, deadline, "body read error")?;
         if n == 0 {
             break;
         }
@@ -257,6 +262,36 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, HttpRespon
         body,
         headers,
     })
+}
+
+fn read_request_chunk(
+    stream: &mut TcpStream,
+    chunk: &mut [u8],
+    deadline: Instant,
+    context: &str,
+) -> Result<usize, HttpResponse> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(HttpResponse::err_json(408, "Request Timeout", "request exceeded 15-second deadline"));
+    }
+    let remaining = deadline.saturating_duration_since(now);
+    let timeout = remaining.min(Duration::from_secs(10));
+    stream.set_read_timeout(Some(timeout)).map_err(|e| {
+        HttpResponse::err_json(400, "Bad Request", &format!("failed to set read timeout: {}", e))
+    })?;
+    match stream.read(chunk) {
+        Ok(n) => {
+            if Instant::now() >= deadline {
+                Err(HttpResponse::err_json(408, "Request Timeout", "request exceeded 15-second deadline"))
+            } else {
+                Ok(n)
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(HttpResponse::err_json(408, "Request Timeout", "request read timed out"))
+        }
+        Err(e) => Err(HttpResponse::err_json(400, "Bad Request", &format!("{}: {}", context, e))),
+    }
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -292,10 +327,7 @@ fn dispatch_request(
         return serve_static(path, state);
     }
 
-    let mut st = match state.lock() {
-        Ok(g) => g,
-        Err(_) => return HttpResponse::err_json(500, "Internal Server Error", "state lock poisoned"),
-    };
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
 
     match (method, path) {
         ("GET", "/api/health") => HttpResponse::ok_json(JsonValue::obj(vec![
@@ -518,14 +550,24 @@ fn dispatch_request(
 
 fn load_or_create_api_token(data_dir: &Path) -> Result<String, String> {
     if let Ok(token) = std::env::var("AIBOX_API_TOKEN") {
-        if !token.is_empty() {
+        if token.len() >= 32 {
             return Ok(token);
         }
-        return Err("AIBOX_API_TOKEN must not be empty".to_string());
+        return Err("AIBOX_API_TOKEN must be at least 32 characters".to_string());
     }
 
     fs::create_dir_all(data_dir).map_err(|e| format!("failed to create data dir: {}", e))?;
     let path = data_dir.join("api.token");
+    if path.exists() {
+        let metadata = fs::metadata(&path)
+            .map_err(|e| format!("failed to read api.token metadata: {}", e))?;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(format!(
+                "api.token has group/world permissions; fix with: chmod 600 {}",
+                path.display()
+            ));
+        }
+    }
     match fs::read_to_string(&path) {
         Ok(token) if !token.trim().is_empty() => return Ok(token.trim().to_string()),
         Ok(_) => return Err("api.token is empty".to_string()),
@@ -598,10 +640,11 @@ fn serve_static(path: &str, state: &Arc<Mutex<AppState>>) -> HttpResponse {
         "application/octet-stream"
     };
 
-    let webui_dir = match state.lock() {
-        Ok(s) => s.webui_dir.clone(),
-        Err(_) => return HttpResponse::err_json(500, "Internal Server Error", "lock failed"),
-    };
+    let webui_dir = state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .webui_dir
+        .clone();
 
     let full_path = webui_dir.join(rel);
     match fs::read(&full_path) {
@@ -695,7 +738,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("aibox_auth_test_{}", now_unix_secs()));
         let _ = fs::remove_dir_all(&dir);
         let state = Arc::new(Mutex::new(AppState::new(&dir, Path::new("webui")).unwrap()));
-        let token = state.lock().unwrap().api_token.clone();
+        let token = state.lock().unwrap_or_else(|e| e.into_inner()).api_token.clone();
         assert_eq!(fs::metadata(dir.join("api.token")).unwrap().permissions().mode() & 0o777, 0o600);
         let request = |method: &str, target: &str, host: &str, authorization: Option<&str>, content_type: Option<&str>| {
             let mut headers = std::collections::HashMap::from([("host".to_string(), host.to_string())]);
@@ -735,5 +778,39 @@ mod tests {
         let mut client = TcpStream::connect(addr).unwrap();
         write!(client, "POST /api/memory HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: {}\r\n\r\n", addr.port(), 1024 * 1024 + 1).unwrap();
         assert_eq!(server.join().unwrap(), 413);
+    }
+
+    #[test]
+    fn test_slow_client_hits_total_request_deadline() {
+        use std::net::SocketAddr;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            match read_http_request(&mut stream) {
+                Err(response) => response.status,
+                Ok(_) => 200,
+            }
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        for byte in [b'G', b'E', b'T'] {
+            let _ = client.write_all(&[byte]);
+            thread::sleep(Duration::from_secs(5));
+        }
+        assert_eq!(server.join().unwrap(), 408);
+    }
+
+    #[test]
+    fn test_api_token_file_permissions_are_restricted() {
+        let dir = std::env::temp_dir().join(format!("aibox_token_mode_{}", now_unix_secs()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let token_path = dir.join("api.token");
+        fs::write(&token_path, "x".repeat(32)).unwrap();
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o640)).unwrap();
+        let err = load_or_create_api_token(&dir).unwrap_err();
+        assert!(err.contains("chmod 600"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

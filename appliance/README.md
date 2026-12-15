@@ -55,3 +55,9 @@ This directory contains the systemd unit, NixOS appliance configuration, and VM 
    ./appliance/build-vm.sh run
    ```
    QEMU forwards `127.0.0.1:8080` on the host to port `8080` inside the VM.
+
+3. From the host, create an SSH tunnel and open the Web UI with the API token:
+   ```bash
+   ssh -L 8080:127.0.0.1:8080 user@vm
+   ```
+   Then open `http://127.0.0.1:8080/#token=<contents of /var/lib/aibox/api.token>`.

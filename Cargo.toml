@@ -7,3 +7,6 @@ description = "Zero-dependency AI Box security daemon with policy firewall, audi
 [[bin]]
 name = "aibox-daemon"
 path = "daemon/src/main.rs"
+
+[dependencies]
+chacha20poly1305 = "0.10"

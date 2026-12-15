@@ -34,6 +34,7 @@ PrivateDevices=yes
 
 # Network & Address Family Restrictions
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# IPAddressDeny=any also blocks AIBOX_CLOUD_URL; add a model host to IPAddressAllow when needed.
 IPAddressDeny=any
 IPAddressAllow=127.0.0.1
 

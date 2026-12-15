@@ -45,6 +45,11 @@ pub struct SnapshotManager {
     next_seq: usize,
 }
 
+pub struct SandboxPath {
+    pub relative: PathBuf,
+    pub full: PathBuf,
+}
+
 impl SnapshotManager {
     pub fn new(data_dir: &Path) -> Result<Self, String> {
         let sandbox_dir = data_dir.join("sandbox");
@@ -53,6 +58,8 @@ impl SnapshotManager {
             .map_err(|e| format!("failed to create sandbox dir: {}", e))?;
         fs::create_dir_all(&snapshots_dir)
             .map_err(|e| format!("failed to create snapshots dir: {}", e))?;
+        let sandbox_dir = fs::canonicalize(&sandbox_dir)
+            .map_err(|e| format!("failed to canonicalize sandbox dir: {}", e))?;
 
         let mut records = Vec::new();
         if let Ok(entries) = fs::read_dir(&snapshots_dir) {
@@ -84,13 +91,17 @@ impl SnapshotManager {
         &self.sandbox_dir
     }
 
-    pub fn sanitize_rel_path(&self, rel: &str) -> Result<PathBuf, String> {
-        let trimmed = rel.trim().trim_start_matches('/');
-        if trimmed.is_empty() {
+    pub fn resolve_sandbox_path(&self, rel: &str) -> Result<SandboxPath, String> {
+        let input = Path::new(rel.trim());
+        if input.as_os_str().is_empty() {
             return Err("empty file path".to_string());
         }
+        if input.is_absolute() {
+            return Err(format!("absolute path blocked: {}", rel));
+        }
+
         let mut clean = PathBuf::new();
-        for comp in Path::new(trimmed).components() {
+        for comp in input.components() {
             match comp {
                 Component::Normal(p) => clean.push(p),
                 Component::CurDir => {}
@@ -99,15 +110,54 @@ impl SnapshotManager {
                 }
             }
         }
-        if clean.as_os_str().is_empty() {
-            return Err("invalid file path".to_string());
+
+        let mut candidate = self.sandbox_dir.clone();
+        for component in clean.components() {
+            let Component::Normal(name) = component else {
+                return Err(format!("invalid sandbox path: {}", rel));
+            };
+            candidate.push(name);
+            match fs::symlink_metadata(&candidate) {
+                Ok(metadata) => {
+                    if metadata.file_type().is_symlink() {
+                        return Err(format!("symlink in sandbox path is blocked: {}", rel));
+                    }
+                    let canonical = fs::canonicalize(&candidate)
+                        .map_err(|e| format!("failed to canonicalize sandbox path: {}", e))?;
+                    if !canonical.starts_with(&self.sandbox_dir) {
+                        return Err(format!("sandbox path escapes sandbox root: {}", rel));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(format!("failed to inspect sandbox path: {}", e)),
+            }
         }
-        Ok(clean)
+
+        if clean.as_os_str().is_empty() {
+            return Ok(SandboxPath {
+                relative: clean,
+                full: self.sandbox_dir.clone(),
+            });
+        }
+        let full = self.sandbox_dir.join(&clean);
+        let mut ancestor = full.as_path();
+        while !ancestor.exists() {
+            ancestor = ancestor
+                .parent()
+                .ok_or_else(|| "sandbox path has no existing ancestor".to_string())?;
+        }
+        let canonical_ancestor = fs::canonicalize(ancestor)
+            .map_err(|e| format!("failed to canonicalize sandbox ancestor: {}", e))?;
+        if !canonical_ancestor.starts_with(&self.sandbox_dir) {
+            return Err(format!("sandbox path escapes sandbox root: {}", rel));
+        }
+        Ok(SandboxPath { relative: clean, full })
     }
 
     pub fn create_snapshot(&mut self, rel_path: &str, action: &str) -> Result<SnapshotRecord, String> {
-        let clean_rel = self.sanitize_rel_path(rel_path)?;
-        let target = self.sandbox_dir.join(&clean_rel);
+        let resolved = self.resolve_sandbox_path(rel_path)?;
+        let target = resolved.full;
+        let clean_rel = resolved.relative;
         let id = format!("snap-{:04}", self.next_seq);
         self.next_seq += 1;
 
@@ -144,8 +194,7 @@ impl SnapshotManager {
             return Err(format!("snapshot '{}' was already rolled back", id));
         }
 
-        let target_rel = self.sanitize_rel_path(&self.records[idx].target_path)?;
-        let target = self.sandbox_dir.join(&target_rel);
+        let target = self.resolve_sandbox_path(&self.records[idx].target_path)?.full;
 
         if self.records[idx].existed_before {
             let bak_path = self.snapshots_dir.join(format!("{}.bak", id));
@@ -155,7 +204,11 @@ impl SnapshotManager {
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("failed to create parent dir: {}", e))?;
             }
-            fs::write(&target, bytes)
+            let checked_target = self.resolve_sandbox_path(&self.records[idx].target_path)?.full;
+            if checked_target != target {
+                return Err("sandbox target changed while restoring".to_string());
+            }
+            fs::write(&checked_target, bytes)
                 .map_err(|e| format!("failed to restore file: {}", e))?;
         } else if target.exists() {
             fs::remove_file(&target)
@@ -187,6 +240,7 @@ impl SnapshotManager {
 mod tests {
     use super::*;
     use crate::util::now_unix_secs;
+    use std::os::unix::fs::symlink;
 
     #[test]
     fn test_snapshot_and_undo_new_and_existing_file() {
@@ -214,8 +268,42 @@ mod tests {
         assert!(!note_path.exists());
 
         // 3. Path traversal blocked
-        assert!(mgr.sanitize_rel_path("../etc/passwd").is_err());
+        assert!(mgr.resolve_sandbox_path("../etc/passwd").is_err());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolver_rejects_escape_and_symlink_paths() {
+        let dir = std::env::temp_dir().join(format!("aibox_paths_test_{}", now_unix_secs()));
+        let _ = fs::remove_dir_all(&dir);
+        let mgr = SnapshotManager::new(&dir).unwrap();
+        assert!(mgr.resolve_sandbox_path("../x").is_err());
+        assert!(mgr.resolve_sandbox_path("/etc/passwd").is_err());
+        assert!(mgr.resolve_sandbox_path("normal/nested/file.txt").is_ok());
+
+        let sandbox = mgr.sandbox_dir().to_path_buf();
+        symlink("/etc", sandbox.join("etc-link")).unwrap();
+        assert!(mgr.resolve_sandbox_path("etc-link/passwd").is_err());
+
+        let outside = dir.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, sandbox.join("parent-link")).unwrap();
+        assert!(mgr.resolve_sandbox_path("parent-link/child.txt").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolver_allows_normal_nested_paths() {
+        let dir = std::env::temp_dir().join(format!("aibox_nested_path_{}", now_unix_secs()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut mgr = SnapshotManager::new(&dir).unwrap();
+        let resolved = mgr.resolve_sandbox_path("nested/dir/file.txt").unwrap();
+        assert!(resolved.full.starts_with(mgr.sandbox_dir()));
+        mgr.create_snapshot("nested/dir/file.txt", "sandbox.write").unwrap();
+        fs::create_dir_all(resolved.full.parent().unwrap()).unwrap();
+        fs::write(&resolved.full, b"safe").unwrap();
+        assert_eq!(fs::read(&resolved.full).unwrap(), b"safe");
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -3,10 +3,15 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+
 use crate::json::{parse_json, JsonValue};
 use crate::util::{hex_decode, hex_encode, hmac_sha256, now_iso8601, random_bytes, sha256};
 
 const MAGIC: &[u8; 6] = b"AIBOX1";
+const VERSION_LEGACY: u8 = 1;
+const VERSION_AEAD: u8 = 2;
 
 #[derive(Debug, Clone)]
 pub struct MemoryEntry {
@@ -106,21 +111,15 @@ impl MemoryStore {
         let plaintext = arr.to_json_string().into_bytes();
 
         let nonce = self.next_nonce()?;
-        let enc_key = hmac_sha256(&self.master_key, b"aibox-enc-v1");
-        let mac_key = hmac_sha256(&self.master_key, b"aibox-mac-v1");
+        let cipher = ChaCha20Poly1305::new((&self.master_key).into());
+        let ciphertext = cipher
+            .encrypt(Nonce::from_slice(&nonce), plaintext.as_ref())
+            .map_err(|_| "failed to encrypt memory".to_string())?;
 
-        // TODO: replace this construction with ChaCha20-Poly1305 from a vetted crate.
-        let ciphertext = xor_keystream(&enc_key, &nonce, &plaintext);
-
-        let mut mac_input = Vec::with_capacity(16 + ciphertext.len());
-        mac_input.extend_from_slice(&nonce);
-        mac_input.extend_from_slice(&ciphertext);
-        let tag = hmac_sha256(&mac_key, &mac_input);
-
-        let mut blob = Vec::with_capacity(6 + 16 + 32 + ciphertext.len());
+        let mut blob = Vec::with_capacity(7 + nonce.len() + ciphertext.len());
         blob.extend_from_slice(MAGIC);
+        blob.push(VERSION_AEAD);
         blob.extend_from_slice(&nonce);
-        blob.extend_from_slice(&tag);
         blob.extend_from_slice(&ciphertext);
 
         fs::write(&self.enc_path, blob)
@@ -130,30 +129,23 @@ impl MemoryStore {
     fn load(&mut self) -> Result<(), String> {
         let blob = fs::read(&self.enc_path)
             .map_err(|e| format!("failed to read encrypted memory: {}", e))?;
-        if blob.len() < 6 + 16 + 32 {
+        if blob.len() < MAGIC.len() + 1 {
             return Err("corrupted memory.enc: file too short".to_string());
         }
         if &blob[0..6] != MAGIC {
             return Err("corrupted memory.enc: bad magic header".to_string());
         }
-
-        let nonce: [u8; 16] = blob[6..22].try_into().unwrap();
-        let tag: [u8; 32] = blob[22..54].try_into().unwrap();
-        let ciphertext = &blob[54..];
-
-        let enc_key = hmac_sha256(&self.master_key, b"aibox-enc-v1");
-        let mac_key = hmac_sha256(&self.master_key, b"aibox-mac-v1");
-
-        let mut mac_input = Vec::with_capacity(16 + ciphertext.len());
-        mac_input.extend_from_slice(&nonce);
-        mac_input.extend_from_slice(ciphertext);
-        let expected_tag = hmac_sha256(&mac_key, &mac_input);
-
-        if !constant_time_eq(&tag, &expected_tag) {
-            return Err("memory.enc HMAC verification failed".to_string());
-        }
-
-        let plaintext = xor_keystream(&enc_key, &nonce, ciphertext);
+        let (plaintext, should_migrate) = match blob[6] {
+            VERSION_AEAD => match decrypt_v2(&self.master_key, &blob[7..]) {
+                Ok(plaintext) => (plaintext, false),
+                Err(_) => (decrypt_legacy(&self.master_key, &blob[6..])?, true),
+            },
+            VERSION_LEGACY => match decrypt_legacy(&self.master_key, &blob[7..]) {
+                Ok(plaintext) => (plaintext, true),
+                Err(_) => (decrypt_legacy(&self.master_key, &blob[6..])?, true),
+            },
+            _ => (decrypt_legacy(&self.master_key, &blob[6..])?, true),
+        };
         let json_str = String::from_utf8(plaintext)
             .map_err(|_| "decrypted memory is not valid UTF-8".to_string())?;
         let val = parse_json(&json_str)?;
@@ -162,12 +154,44 @@ impl MemoryStore {
             .ok_or_else(|| "decrypted memory is not a JSON array".to_string())?;
 
         self.entries = arr.iter().filter_map(MemoryEntry::from_json).collect();
+        if should_migrate {
+            self.save()?;
+        }
         Ok(())
     }
 
-    fn next_nonce(&mut self) -> Result<[u8; 16], String> {
-        random_bytes::<16>()
+    fn next_nonce(&mut self) -> Result<[u8; 12], String> {
+        random_bytes::<12>()
     }
+}
+
+fn decrypt_v2(master_key: &[u8; 32], payload: &[u8]) -> Result<Vec<u8>, String> {
+    if payload.len() < 12 + 16 {
+        return Err("corrupted memory.enc: AEAD payload too short".to_string());
+    }
+    let cipher = ChaCha20Poly1305::new(master_key.into());
+    cipher
+        .decrypt(Nonce::from_slice(&payload[..12]), &payload[12..])
+        .map_err(|_| "memory.enc authentication failed".to_string())
+}
+
+fn decrypt_legacy(master_key: &[u8; 32], payload: &[u8]) -> Result<Vec<u8>, String> {
+    if payload.len() < 16 + 32 {
+        return Err("corrupted legacy memory.enc: file too short".to_string());
+    }
+    let nonce: [u8; 16] = payload[..16].try_into().unwrap();
+    let tag: [u8; 32] = payload[16..48].try_into().unwrap();
+    let ciphertext = &payload[48..];
+    let enc_key = hmac_sha256(master_key, b"aibox-enc-v1");
+    let mac_key = hmac_sha256(master_key, b"aibox-mac-v1");
+    let mut mac_input = Vec::with_capacity(16 + ciphertext.len());
+    mac_input.extend_from_slice(&nonce);
+    mac_input.extend_from_slice(ciphertext);
+    let expected_tag = hmac_sha256(&mac_key, &mac_input);
+    if !constant_time_eq(&tag, &expected_tag) {
+        return Err("legacy memory.enc HMAC verification failed".to_string());
+    }
+    Ok(xor_keystream(&enc_key, &nonce, ciphertext))
 }
 
 fn xor_keystream(enc_key: &[u8; 32], nonce: &[u8; 16], data: &[u8]) -> Vec<u8> {
@@ -197,12 +221,6 @@ fn load_or_create_key(data_dir: &Path) -> Result<[u8; 32], String> {
     if let Ok(key_path) = std::env::var("AIBOX_MEMORY_KEY_FILE") {
         if !key_path.trim().is_empty() {
             return load_key_file(Path::new(&key_path));
-        }
-    }
-
-    if let Ok(env_key) = std::env::var("AIBOX_MEMORY_KEY") {
-        if !env_key.trim().is_empty() {
-            return Ok(sha256(env_key.as_bytes()));
         }
     }
 
@@ -281,13 +299,51 @@ mod tests {
             assert_eq!(store.search("helix")[0].key, "preferred_editor");
         }
 
-        // Tamper with ciphertext -> should fail HMAC
+        // Tamper with ciphertext -> authenticated decryption must fail.
         let mut tampered = fs::read(dir.join("memory.enc")).unwrap();
         let last = tampered.len() - 1;
         tampered[last] ^= 0xff;
         fs::write(dir.join("memory.enc"), tampered).unwrap();
         assert!(MemoryStore::new(&dir).is_err());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_legacy_memory_file_migrates_to_chacha20_poly1305() {
+        let dir = std::env::temp_dir().join(format!("aibox_mem_migration_{}", now_unix_secs()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = MemoryStore::new(&dir).unwrap();
+        let legacy_entries = JsonValue::Array(vec![
+            MemoryEntry {
+                key: "legacy_key".to_string(),
+                value: "legacy_value".to_string(),
+                updated_at: "2026-01-01T00:00:00Z".to_string(),
+            }
+            .to_json(),
+        ]);
+        let plaintext = legacy_entries.to_json_string().into_bytes();
+        let nonce = [0x5au8; 16];
+        let enc_key = hmac_sha256(&store.master_key, b"aibox-enc-v1");
+        let mac_key = hmac_sha256(&store.master_key, b"aibox-mac-v1");
+        let ciphertext = xor_keystream(&enc_key, &nonce, &plaintext);
+        let mut mac_input = nonce.to_vec();
+        mac_input.extend_from_slice(&ciphertext);
+        let tag = hmac_sha256(&mac_key, &mac_input);
+        let mut legacy_blob = MAGIC.to_vec();
+        legacy_blob.extend_from_slice(&nonce);
+        legacy_blob.extend_from_slice(&tag);
+        legacy_blob.extend_from_slice(&ciphertext);
+        fs::write(&store.enc_path, legacy_blob).unwrap();
+        drop(store);
+
+        let migrated = MemoryStore::new(&dir).unwrap();
+        assert_eq!(migrated.count(), 1);
+        assert_eq!(migrated.list()[0].key, "legacy_key");
+        let current_blob = fs::read(dir.join("memory.enc")).unwrap();
+        assert_eq!(&current_blob[..MAGIC.len()], MAGIC);
+        assert_eq!(current_blob[MAGIC.len()], VERSION_AEAD);
+        assert!(current_blob.len() >= MAGIC.len() + 1 + 12 + 16);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -201,7 +201,7 @@ fn execute_allowed(
 
     match intent {
         ParsedIntent::WriteFile { path, content } => {
-            let clean_rel = match ctx.snapshots.sanitize_rel_path(&path) {
+            let resolved = match ctx.snapshots.resolve_sandbox_path(&path) {
                 Ok(p) => p,
                 Err(e) => {
                     let aud = ctx
@@ -239,10 +239,36 @@ fn execute_allowed(
                 }
             };
 
-            let full_path = ctx.snapshots.sandbox_dir().join(&clean_rel);
+            let full_path = resolved.full;
             if let Some(parent) = full_path.parent() {
-                let _ = fs::create_dir_all(parent);
+                if let Err(e) = fs::create_dir_all(parent) {
+                    return AgentRunResult {
+                        status: "error".to_string(),
+                        action: action.to_string(),
+                        risk: risk.as_str().to_string(),
+                        decision: "allow".to_string(),
+                        reply: format!("Failed to create sandbox parent directory: {}", e),
+                        model_mode: mode,
+                        snapshot_id: Some(snap.id),
+                        approval_id: None,
+                        audit_id: None,
+                    };
+                }
             }
+            let full_path = match ctx.snapshots.resolve_sandbox_path(&path) {
+                Ok(resolved) => resolved.full,
+                Err(e) => return AgentRunResult {
+                    status: "denied".to_string(),
+                    action: action.to_string(),
+                    risk: "High".to_string(),
+                    decision: "deny".to_string(),
+                    reply: format!("Blocked invalid path: {}", e),
+                    model_mode: mode,
+                    snapshot_id: Some(snap.id),
+                    approval_id: None,
+                    audit_id: None,
+                },
+            };
             if let Err(e) = fs::write(&full_path, content.as_bytes()) {
                 return AgentRunResult {
                     status: "error".to_string(),
@@ -289,12 +315,12 @@ fn execute_allowed(
         }
         ParsedIntent::ReadFile { path } => {
             let reply_text = match path {
-                Some(p) => match ctx.snapshots.sanitize_rel_path(&p) {
-                    Ok(clean) => {
-                        let full = ctx.snapshots.sandbox_dir().join(&clean);
+                Some(p) => match ctx.snapshots.resolve_sandbox_path(&p) {
+                    Ok(resolved) => {
+                        let full = resolved.full;
                         match fs::read_to_string(&full) {
-                            Ok(contents) => format!("Contents of {}:\n{}", clean.display(), contents),
-                            Err(_) => format!("File '{}' not found in sandbox.", clean.display()),
+                            Ok(contents) => format!("Contents of {}:\n{}", resolved.relative.display(), contents),
+                            Err(_) => format!("File '{}' not found in sandbox.", resolved.relative.display()),
                         }
                     }
                     Err(e) => format!("Invalid path: {}", e),
@@ -434,8 +460,8 @@ pub fn execute_approved(
     match action {
         "sandbox.delete" => {
             if let Ok(snap) = ctx.snapshots.create_snapshot(target, "sandbox.delete") {
-                if let Ok(clean) = ctx.snapshots.sanitize_rel_path(target) {
-                    let full = ctx.snapshots.sandbox_dir().join(clean);
+                if let Ok(resolved) = ctx.snapshots.resolve_sandbox_path(target) {
+                    let full = resolved.full;
                     let _ = fs::remove_file(full);
                 }
                 let msg = format!(

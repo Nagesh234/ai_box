@@ -71,7 +71,7 @@
     requires = [ "var-lib-aibox.mount" ];
 
     environment = {
-      AIBOX_ADDR = "0.0.0.0:8080";
+      AIBOX_ADDR = "127.0.0.1:8080";
       AIBOX_DATA_DIR = "/var/lib/aibox";
       AIBOX_WEBUI_DIR = "/usr/local/share/aibox/webui";
     };
@@ -97,6 +97,7 @@
       LockPersonality = true;
       PrivateDevices = true;
       RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
+      # IPAddressDeny=any also blocks AIBOX_CLOUD_URL; add a model host to IPAddressAllow when needed.
       IPAddressDeny = "any";
       IPAddressAllow = "127.0.0.1";
 
